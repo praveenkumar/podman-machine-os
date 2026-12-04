@@ -3,23 +3,16 @@
 This repo is for building the disk images for podman machine.
 
 ## Building the image
+```
+sudo podman build -t localhost/podman-machine-bootc:test -f podman-image/Containerfile.BOOTC ./podman-image --build-arg FEDORA_VERSION=45
+sudo IMGREF=localhost/podman-machine-bootc:test ./bootc-image-builder/build.sh qemu
+podman machine init --image-path outdir/podman-machine.x86_64.qemu.qcow2.zst machine-os-test --log-level debug
+```
 
-Note this repo use git submodules. You must either clone the repo with `--recurse-submodules` or
-run `git submodule update --init`
-
-`./build.sh`
-
-### Requirements:
-
-- Only runs on Linux as root
-- `curl`
-- `podman` (rootful)
-- `rpm-ostree`
-- `zstd`
-- `SELinux` in permissive mode?
-- `osbuild`, `osbuild-tools`, `osbuild-ostree`, `jq`, `xfsprogs`, `e2fsprogs`
-  (custom-coreos-disk-image.sh reqs)
-- `koji` (only if building podman from a PR)
+## Testing the image using qemu directly
+```
+qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 2048  -drive if=virtio,file=/home/prkumar/.local/share/containers/podman/machine/qemu/machine-os-test-amd64.qcow2,snapshot=on -fw_cfg name=opt/com.coreos/config,file=/home/prkumar/.config/containers/podman/machine/qemu/qemu/machine-os-test.ign -display none -serial stdio -monitor none
+```
 
 Environment variables that affect the build:
 

@@ -1,0 +1,35 @@
+# bootc-image-builder config for the podman machine OS image.
+#
+# Passed to bootc-image-builder via --config, see ./build.sh in this
+# directory. This is the counterpart to the Containerfile.BOOTC rootfs:
+# everything here is applied at disk image build time and cannot be baked
+# into the container image.
+#
+# This config targets the qemu (qcow2) image. For other platforms copy
+# this file and change ignition.platform.id accordingly:
+#   - qemu (podman machine on Linux/macOS via gvproxy):  ignition.platform.id=qemu
+#     (podman machine passes the ignition config via qemu fw_cfg)
+#   - hyperv (Windows) and applehv (macOS): podman machine writes the
+#     ignition config into /boot/ignition of the disk image before first
+#     boot; the platform id must match what podman machine sets.
+
+[customizations.kernel]
+# "$ignition_firstboot" is expanded by the GRUB snippet shipped in the
+# ignition-grub package: it becomes "ignition.firstboot" on the first
+# boot (while the /boot/ignition.firstboot stamp exists) and is empty on
+# subsequent boots, making ignition a one-shot.
+# - ignition.platform.id: which provider reads the config (fw_cfg on qemu).
+# - systemd.gpt_auto=0: required with XBOOTLDR + composefs, matches the
+#   masked systemd-gpt-auto-generator in Containerfile.BOOTC.
+# - ostree.prepare-root.composefs=0: same karg we pass today via
+#   custom-coreos-disk-images.sh --extra-kargs, kept for compatibility
+#   until composefs is validated for the machine images.
+# - systemd.setenv=IGNITION_ARGS=--log-to-stdout: get ignition logs into
+#   kmsg for debugging failed first boots.
+append = "$ignition_firstboot ignition.platform.id=qemu systemd.gpt_auto=0 ostree.prepare-root.composefs=0 systemd.setenv=IGNITION_ARGS=--log-to-stdout"
+
+[customizations.ignition.firstboot]
+# Let bootc-image-builder create the /boot/ignition.firstboot stamp so
+# ignition runs exactly once. Do NOT create this file in the container
+# build (see Containerfile.BOOTC).
+empty = true

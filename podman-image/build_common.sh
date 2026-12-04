@@ -19,9 +19,16 @@ EOF
 
 echo "confdir /etc/chrony.d" >> /etc/chrony.conf
 
-cat >/etc/profile.d/docker-host.sh <<'EOF'
-export DOCKER_HOST="unix://$(podman info -f "{{.Host.RemoteSocket.Path}}")"
-EOF
+# Do NOT create /etc/profile.d/docker-host.sh here — the same file is
+# emitted by `podman machine` via Ignition (pkg/machine/ignition.go, no
+# overwrite:true). On FCOS /sysroot/etc is empty at Ignition time so the
+# duplicate was harmless; on bootc the image's /etc is already materialized
+# and Ignition bails with "A file exists there already and overwrite is
+# false". Ignition is the source of truth for this file.
+# cat >/etc/profile.d/docker-host.sh <<'EOF'
+# export DOCKER_HOST="unix://$(podman info -f "{{.Host.RemoteSocket.Path}}")"
+# EOF
+rm -f /etc/profile.d/docker-host.sh || true
 
 cat >/usr/share/containers/registries.conf.d/999-podman-machine.conf <<EOF
 # Issue #11489: make sure that we can inject a custom registries.conf

@@ -1,0 +1,170 @@
+# Alternative to Containerfile.COREOS using the Fedora bootc base image
+# instead of Fedora CoreOS.
+#
+# Ignition support follows the upstream integration guide:
+# https://github.com/ignition-io/ignition/blob/main/docs/ignition-integration.md
+#
+# IMPORTANT: this Containerfile only builds the rootfs. The following are
+# NOT provided here and must be configured in the disk image build step
+# (bootc-image-builder, replacing custom-coreos-disk-images.sh):
+#   - Partition layout with labels: root (xfs), boot (ext4, XBOOTLDR),
+#     EFI-SYSTEM (vfat) and a BIOS-BOOT partition with GPT partlabel
+#     "BIOS-BOOT" (if a BIOS partition is created).
+#   - Kernel args: "$ignition_firstboot ignition.platform.id=<platform>
+#     systemd.gpt_auto=0 ostree.prepare-root.composefs=0" and
+#     [customizations.ignition.firstboot] empty = true so the builder
+#     creates the firstboot stamp (do NOT touch the stamp in here).
+#   - Partition labels are the bootc-image-builder defaults (root, boot,
+#     EFI-SYSTEM); no bootc.toml distro override is needed (see note below).
+#
+# NOTE: ignition-integration is built with WITH_INTEGRATION=1 upstream.
+# Verify the Fedora ignition package actually ships this subpackage,
+# otherwise a build-from-source stage (like the SELinux one below) is
+# needed to obtain it.
+
+# Compile SELinux in a throwaway stage using the same base as the final
+# image so policy module format matches.
+ARG BASE_IMAGE=quay.io/fedora/fedora-bootc:45
+FROM ${BASE_IMAGE} AS qemu_guest_agent_vsock_selinux
+COPY qemu_guest_agent_vsock.te /qemu_guest_agent_vsock.te
+RUN dnf install -y checkpolicy policycoreutils && dnf clean all && \
+    checkmodule -M -m -o /qemu_guest_agent_vsock.mod /qemu_guest_agent_vsock.te && \
+    semodule_package -o /qemu_guest_agent_vsock.pp -m /qemu_guest_agent_vsock.mod
+
+FROM ${BASE_IMAGE}
+
+ARG PODMAN_PR_NUM=${PODMAN_PR_NUM}
+ARG NETAVARK_PR_NUM=${NETAVARK_PR_NUM}
+ARG AARDVARK_DNS_PR_NUM=${AARDVARK_DNS_PR_NUM}
+ARG FEDORA_VERSION=${FEDORA_VERSION}
+
+# Install podman and the common machine configuration
+# (containers.conf, sshd tuning, chrony, sysctl, presets, ...).
+RUN --mount=type=bind,source=/build_common.sh,target=/run/build_common.sh,z \
+    /run/build_common.sh
+
+COPY podman-iptables.conf /etc/modules-load.d/podman-iptables.conf
+
+# Work around for network-online.target issue https://github.com/containers/podman/issues/26134
+COPY podman-user-wait-network-online-override.conf /usr/lib/systemd/user/podman-user-wait-network-online.service.d/podman-user-wait-network-online-override.conf
+
+# Configure our own systemd unit presets.
+COPY 00-podman-machine.preset /usr/lib/systemd/system-preset/00-podman-machine.preset
+
+# Add work around to fixup /etc/subuid /etc/subgid files.
+# https://github.com/containers/podman-machine-os/issues/226
+COPY fixup-subuid-subgid.service /usr/lib/systemd/system/fixup-subuid-subgid.service
+COPY 00-trigger-fixup-subuid-subgid.conf /usr/lib/systemd/system/user@.service.d/00-trigger-fixup-subuid-subgid.conf
+
+## Enables automatic login on the console;
+## there's no security concerns here, and this makes debugging easier.
+## xref https://docs.fedoraproject.org/en-US/fedora-coreos/tutorial-autologin/
+COPY  10-autologin.conf /etc/systemd/system/serial-getty@.service.d/10-autologin.conf
+COPY  10-autologin.conf /etc/systemd/system/getty@.service.d/10-autologin.conf
+
+# Disable the systemd resolver, the unit cannot be disabled/ or masked
+# https://fedoraproject.org/wiki/Changes/systemd-resolved#Fully_opting_out_of_systemd-resolved_use
+# https://github.com/containers/podman-machine-os/issues/18
+RUN --network=none rm -vf /etc/resolv.conf && rpm -e systemd-resolved
+
+# Compatibility symlink that FCOS creates via Ignition (ignition.go:getLinks
+# /usr/local/bin/docker -> /usr/bin/podman, overwrite:true). On bootc /usr
+# is an immutable ostree deployment at Ignition time, so the Ignition link
+# fails with "unlinkat ... read-only filesystem". Provide it from the image
+# instead; on bootc Ignition should not manage /usr paths.
+RUN mkdir -p /usr/local/bin && ln -snf /usr/bin/podman /usr/local/bin/docker
+
+# For Rosetta
+COPY rosetta-activation.service /etc/systemd/system/rosetta-activation.service
+COPY rosetta-activation.sh /usr/local/bin/rosetta-activation.sh
+
+# qemu-guest-agent over vsock
+COPY --from=qemu_guest_agent_vsock_selinux /qemu_guest_agent_vsock.pp /tmp/qemu_guest_agent_vsock.pp
+RUN semodule -i /tmp/qemu_guest_agent_vsock.pp && rm -f /tmp/qemu_guest_agent_vsock.pp
+COPY qemu-guest-agent.service /etc/systemd/system/qemu-guest-agent.service
+
+############################################################
+# Ignition support (replaces what FCOS ships in the base)
+############################################################
+
+# FIXME: ignition-integration is not in Fedora yet (built WITH_INTEGRATION=1
+# upstream). This third-party copr is a stopgap for testing only — do not
+# ship images built from it. Long term this needs either a Fedora package
+# review or a source-build stage like the SELinux one above.
+RUN dnf install -y dnf5-plugins && \
+    dnf copr enable -y bipinbn/ignition-integration && \
+    dnf install -y ignition ignition-grub ignition-integration && dnf clean all
+
+# NOTE: do NOT create /usr/lib/bootc/bootc.toml here. A partial file
+# makes bootc treat it as a full distro-spec override and it then fails
+# with "missing required info: DefaultRootFs" during image building.
+# Fedora's built-in distro defaults already provide the expected root
+# filesystem type and mount specs for bootc-image-builder.
+
+# Ignition only runs when "ignition.firstboot" is on the kernel command
+# line. ignition-grub ships a GRUB snippet that expands
+# "$ignition_firstboot" when the firstboot stamp exists; the karg itself
+# is added by the disk image builder, not here.
+
+# Real-root /boot mount. The disk image builder may not emit an fstab
+# entry, so mount by label explicitly. This is required by the
+# ignition-integration transposefs services and for the firstboot config
+# in /boot/ignition.
+RUN cat > /usr/lib/systemd/system/boot.mount <<'EOF'
+[Unit]
+DefaultDependencies=no
+After=local-fs-pre.target
+Before=local-fs.target
+
+[Mount]
+What=/dev/disk/by-label/boot
+Where=/boot
+Type=ext4
+
+[Install]
+WantedBy=local-fs.target
+EOF
+
+RUN mkdir -p /usr/lib/systemd/system/local-fs.target.wants && \
+    ln -s ../boot.mount /usr/lib/systemd/system/local-fs.target.wants/boot.mount
+
+RUN cat > /usr/lib/systemd/system/podman-machine-ignition-firstboot-cleanup.service <<'EOF'
+[Unit]
+Description=Remove Ignition firstboot stamp and config after first boot
+# Only run on the real root, never in the initramfs.
+ConditionPathExists=/etc/systemd/system
+# /boot/ignition is only present when ignition actually ran with a config.
+ConditionPathExists=/boot/ignition
+
+[Service]
+Type=oneshot
+# Private /boot so a bind-mounted /boot (e.g. from the host) is not touched.
+MountFlags=slave
+ExecStart=/usr/bin/rm -rf /boot/ignition.firstboot /boot/ignition
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+RUN mkdir -p /usr/lib/systemd/system/multi-user.target.wants && \
+    ln -s ../podman-machine-ignition-firstboot-cleanup.service /usr/lib/systemd/system/multi-user.target.wants/podman-machine-ignition-firstboot-cleanup.service
+
+# Mask the gpt auto generator, it conflicts with the XBOOTLDR + composefs
+# setup (efi.automount failure), see the ignition integration docs. The
+# corresponding "systemd.gpt_auto=0" karg is added by the disk image
+# builder.
+RUN ln -s /dev/null /etc/systemd/system/systemd-gpt-auto-generator.service
+
+# Make sure kmsg logging from the initramfs works for debugging.
+# systemd.setenv=IGNITION_ARGS=--log-to-stdout must also be passed as a
+# kernel arg by the disk image builder for this to be effective.
+
+# Regenerate the initramfs LAST, after all dracut modules (ignition,
+# ignition-integration, ostree) are present in the image. Without this
+# the ignition dracut modules are not in the initramfs and firstboot
+# provisioning silently does nothing.
+RUN kver=$(ls /usr/lib/modules) && \
+    env DRACUT_NO_XATTR=1 dracut -vf /usr/lib/modules/$kver/initramfs.img "$kver"
+
+# Do NOT create /boot/ignition.firstboot here; the disk image builder
+# must create the stamp ([customizations.ignition.firstboot] empty=true).
